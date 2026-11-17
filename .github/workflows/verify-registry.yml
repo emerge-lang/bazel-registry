@@ -1,0 +1,84 @@
+name: Verify registry
+
+on:
+  pull_request:
+    paths:
+      - "modules/**"
+      - "bazel_registry.json"
+      - ".github/scripts/**"
+      - ".github/workflows/verify-registry.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect new module versions
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.detect.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate registry-wide JSON
+        run: |
+          jq empty bazel_registry.json
+          for metadata in modules/*/metadata.json; do
+            jq -e '.versions | type == "array"' "$metadata" >/dev/null || { echo "::error file=$metadata::invalid metadata.json"; exit 1; }
+          done
+
+      - name: Check immutability and detect new versions
+        id: detect
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base=$(git merge-base "$BASE_SHA" HEAD)
+          versions=$(.github/scripts/changed-module-versions.sh "$base")
+          echo "New module versions: $versions"
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Verify ${{ matrix.module }}@${{ matrix.version }}
+    needs: changes
+    if: needs.changes.outputs.versions != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Static checks
+        run: .github/scripts/verify-module-version.sh "${{ matrix.module }}" "${{ matrix.version }}"
+
+      - name: Resolve and fetch with Bazel
+        env:
+          MODULE: ${{ matrix.module }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          registry="$PWD"
+          ws=$(mktemp -d)
+          cd "$ws"
+          echo "8.x" > .bazelversion
+          cat > MODULE.bazel <<EOF
+          module(name = "registry_test")
+          bazel_dep(name = "$MODULE", version = "$VERSION")
+          EOF
+          touch BUILD.bazel
+
+          flags=(
+            "--registry=file://$registry"
+            "--registry=https://bcr.bazel.build"
+            "--lockfile_mode=off"
+            # the version under test must be resolved exactly, not bumped by MVS
+            "--check_direct_dependencies=error"
+          )
+
+          # bazelisk is preinstalled as `bazel` on GitHub-hosted runners
+          bazel mod graph "${flags[@]}"
+          # builds every target of the module; this fetches the module source plus all repos its targets
+          # depend on (e.g. http_archive downloads, whose checksums are verified along the way)
+          bazel build "${flags[@]}" "@$MODULE//..."
