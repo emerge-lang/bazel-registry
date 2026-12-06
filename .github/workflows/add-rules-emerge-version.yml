@@ -7,12 +7,29 @@ on:
         description: "rules_emerge version to add, e.g. 0.10.0 (a leading 'v' is accepted)"
         required: true
         type: string
+  # called from the release workflow in emerge-lang/compiler. When called, the job runs in the context of the
+  # calling repository, so github.token cannot write to this registry; the caller has to supply a token.
+  workflow_call:
+    inputs:
+      version:
+        description: "rules_emerge version to add, e.g. 0.10.0 (a leading 'v' is accepted)"
+        required: true
+        type: string
+    secrets:
+      REGISTRY_TOKEN:
+        description: >-
+          Token with Contents and Pull requests write access to emerge-lang/bazel-registry. Used to push the
+          branch and open the PR. A PR opened with this token (unlike github.token) also triggers the
+          registry verification.
+        required: true
 
 permissions:
   contents: write
 
 env:
   COMPILER_REPO: emerge-lang/compiler
+  REGISTRY_REPO: emerge-lang/bazel-registry
+  REGISTRY_DEFAULT_BRANCH: main
   MODULE_DIR: modules/rules_emerge
 
 jobs:
@@ -50,7 +67,22 @@ jobs:
             exit 1
           fi
 
+      - name: Check token
+        env:
+          HAS_REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN != '' }}
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          if [ "$CURRENT_REPO" != "$REGISTRY_REPO" ] && [ "$HAS_REGISTRY_TOKEN" != "true" ]; then
+            echo "::error::Called from $CURRENT_REPO without a REGISTRY_TOKEN; cannot write to $REGISTRY_REPO"
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
+        with:
+          # explicit, because when called via workflow_call the default would be the calling repository
+          repository: ${{ env.REGISTRY_REPO }}
+          ref: ${{ env.REGISTRY_DEFAULT_BRANCH }}
+          token: ${{ secrets.REGISTRY_TOKEN || github.token }}
 
       - name: Create branch and add module version
         id: add
@@ -97,12 +129,14 @@ jobs:
           git status
           git diff
 
-      - name: Commit and push
+      - name: Commit, push and open PR
         env:
           VERSION: ${{ steps.version.outputs.version }}
           BRANCH: ${{ steps.add.outputs.branch }}
           ACTOR: ${{ github.actor }}
           ACTOR_ID: ${{ github.actor_id }}
+          HAS_REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN != '' }}
+          GH_TOKEN: ${{ secrets.REGISTRY_TOKEN || github.token }}
         run: |
           git config user.name "$ACTOR"
           git config user.email "$ACTOR_ID+$ACTOR@users.noreply.github.com"
@@ -111,6 +145,18 @@ jobs:
           git commit -m "Add rules_emerge $VERSION"
           git push -u origin "$BRANCH"
 
-          compare_url="${{ github.server_url }}/${{ github.repository }}/compare/${{ github.event.repository.default_branch }}...$BRANCH?expand=1"
-          echo "Open a PR for $BRANCH: $compare_url" >> "$GITHUB_STEP_SUMMARY"
-          echo "::notice::Branch $BRANCH pushed. Open a PR: $compare_url"
+          if [ "$HAS_REGISTRY_TOKEN" = "true" ]; then
+            # github.token cannot open PRs here (and PRs it opens would not trigger the verification anyway)
+            pr_url=$(gh pr create \
+              --repo "$REGISTRY_REPO" \
+              --base "$REGISTRY_DEFAULT_BRANCH" \
+              --head "$BRANCH" \
+              --title "Add rules_emerge $VERSION" \
+              --body "Adds rules_emerge $VERSION, released at https://github.com/$COMPILER_REPO/releases/tag/v$VERSION")
+            echo "Opened PR for rules_emerge $VERSION: $pr_url" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::Opened PR: $pr_url"
+          else
+            compare_url="${{ github.server_url }}/$REGISTRY_REPO/compare/$REGISTRY_DEFAULT_BRANCH...$BRANCH?expand=1"
+            echo "Open a PR for $BRANCH: $compare_url" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::Branch $BRANCH pushed. Open a PR: $compare_url"
+          fi
