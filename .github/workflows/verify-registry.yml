@@ -86,6 +86,7 @@ jobs:
             echo "::error::Module targets include discarded .tmp_git_root packages"
             exit 1
           fi
-          # builds every target of the module; this fetches the module source plus all repos its targets
-          # depend on (e.g. http_archive downloads, whose checksums are verified along the way)
-          bazel build "${flags[@]}" "@$MODULE//..."
+          # Analyze every target and fetch the module source plus all repos its targets depend on (e.g.
+          # http_archive downloads, whose checksums are verified along the way), without executing actions
+          # that may require the module's toolchain to be installed on the runner.
+          bazel build --nobuild "${flags[@]}" "@$MODULE//..."
