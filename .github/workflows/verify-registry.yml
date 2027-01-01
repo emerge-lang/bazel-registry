@@ -62,7 +62,8 @@ jobs:
           registry="$PWD"
           ws=$(mktemp -d)
           cd "$ws"
-          echo "8.x" > .bazelversion
+          # Bazel 9.4 materializes stripped git repositories without exposing .tmp_git_root.
+          echo "9.4.0" > .bazelversion
           cat > MODULE.bazel <<EOF
           module(name = "registry_test")
           bazel_dep(name = "$MODULE", version = "$VERSION")
@@ -79,6 +80,12 @@ jobs:
 
           # bazelisk is preinstalled as `bazel` on GitHub-hosted runners
           bazel mod graph "${flags[@]}"
+          # Guard against recursive target discovery exposing discarded git checkout contents.
+          targets="$(bazel query "${flags[@]}" "@$MODULE//...")"
+          if [[ "$targets" == *".tmp_git_root"* ]]; then
+            echo "::error::Module targets include discarded .tmp_git_root packages"
+            exit 1
+          fi
           # builds every target of the module; this fetches the module source plus all repos its targets
           # depend on (e.g. http_archive downloads, whose checksums are verified along the way)
           bazel build "${flags[@]}" "@$MODULE//..."
